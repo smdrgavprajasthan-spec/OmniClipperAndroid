@@ -1,0 +1,3 @@
+-keep class com.yausername.** { *; }
+-keep class com.arthenica.ffmpegkit.** { *; }
+-keep class com.omniclipper.app.model.** { *; }
