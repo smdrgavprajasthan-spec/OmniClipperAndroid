@@ -32,7 +32,28 @@ class VideoDownloader {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun fetchMetadata(url: String): VideoMetadata = withContext(Dispatchers.IO) {
+    @Volatile
+    private var updatedThisSession = false
+
+    suspend fun ensureUpdated(
+        context: Context,
+        force: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        if (updatedThisSession && !force) return@withContext
+        onProgress?.invoke("Updating YouTube extractor (yt-dlp)...")
+        runCatching {
+            YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._NIGHTLY)
+        }.onFailure {
+            runCatching {
+                YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE)
+            }
+        }
+        updatedThisSession = true
+    }
+
+    suspend fun fetchMetadata(context: Context, url: String): VideoMetadata = withContext(Dispatchers.IO) {
+        ensureUpdated(context)
         val req = YoutubeDLRequest(url.trim()).apply {
             addOption("--dump-single-json")
             addOption("--no-playlist")
@@ -61,6 +82,7 @@ class VideoDownloader {
     }
 
     suspend fun downloadVodOrSlice(
+        context: Context,
         url: String,
         outputDir: File,
         startTimeRange: String? = null,
@@ -68,13 +90,19 @@ class VideoDownloader {
         onProgress: (String) -> Unit
     ): DownloadedVideo = withContext(Dispatchers.IO) {
         outputDir.mkdirs()
+        ensureUpdated(context, onProgress = onProgress)
+
         onProgress("Reading video details...")
-        val meta = runCatching { fetchMetadata(url) }.getOrNull()
+        val meta = runCatching { fetchMetadata(context, url) }.getOrNull()
         val outFile = File(outputDir, "source_${System.currentTimeMillis()}.mp4")
 
-        if (meta?.isLive == true && startTimeRange.isNullOrBlank()) {
-            onProgress("Stream is currently LIVE! Capturing live window...")
-            val liveFile = captureLiveWindow(url, outFile, durationSec = 150)
+        val looksLikeLive = meta?.isLive == true ||
+            url.contains("/live/", ignoreCase = true) ||
+            url.endsWith("/live", ignoreCase = true)
+
+        if (looksLikeLive && startTimeRange.isNullOrBlank() && meta?.isLive == true) {
+            onProgress("Stream is currently LIVE! Capturing 150s live window...")
+            val liveFile = captureLiveWindow(context, url, outFile, durationSec = 150, onProgress = onProgress)
             return@withContext DownloadedVideo(
                 file = liveFile,
                 title = meta.title,
@@ -83,8 +111,39 @@ class VideoDownloader {
             )
         }
 
+        try {
+            executeVodDownload(url, outFile, startTimeRange, endTimeRange, onProgress)
+        } catch (firstErr: Exception) {
+            val msg = firstErr.message.orEmpty()
+            if (msg.contains("403", ignoreCase = true) || msg.contains("SABR", ignoreCase = true)) {
+                onProgress("Refreshing yt-dlp after YouTube 403...")
+                ensureUpdated(context, force = true, onProgress = onProgress)
+                executeVodDownload(url, outFile, startTimeRange, endTimeRange, onProgress)
+            } else {
+                throw firstErr
+            }
+        }
+
+        onProgress("Download complete! Locating video file...")
+        val finalFile = resolveDownloadedFile(outputDir, outFile)
+        DownloadedVideo(
+            file = finalFile,
+            title = meta?.title ?: finalFile.nameWithoutExtension,
+            channel = meta?.channel ?: "Creator",
+            wasLive = meta?.isLive ?: false
+        )
+    }
+
+    private fun executeVodDownload(
+        url: String,
+        outFile: File,
+        startTimeRange: String?,
+        endTimeRange: String?,
+        onProgress: (String) -> Unit
+    ) {
         val req = YoutubeDLRequest(url.trim()).apply {
             addOption("--no-playlist")
+            addOption("--no-part")
             addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best")
             addOption("--merge-output-format", "mp4")
             if (!startTimeRange.isNullOrBlank() || !endTimeRange.isNullOrBlank()) {
@@ -96,27 +155,44 @@ class VideoDownloader {
         }
 
         YoutubeDL.getInstance().execute(req) { progress, _, _ ->
-            if (progress >= 0f) {
+            if (progress in 0f..99.9f) {
                 onProgress("Downloading video... ${progress.toInt()}%")
+            } else if (progress >= 99.9f) {
+                onProgress("Merging video & audio...")
             }
         }
-
-        val finalFile = resolveDownloadedFile(outputDir, outFile)
-        DownloadedVideo(
-            file = finalFile,
-            title = meta?.title ?: finalFile.nameWithoutExtension,
-            channel = meta?.channel ?: "Creator",
-            wasLive = meta?.isLive ?: false
-        )
     }
 
     suspend fun captureLiveWindow(
+        context: Context,
         liveUrl: String,
         outputFile: File,
-        durationSec: Int = 150
+        durationSec: Int = 150,
+        onProgress: ((String) -> Unit)? = null
     ): File = withContext(Dispatchers.IO) {
         outputFile.parentFile?.mkdirs()
+        ensureUpdated(context, onProgress = onProgress)
 
+        // Primary: let yt-dlp hand off to its own bundled ffmpeg with full headers/cookies
+        onProgress?.invoke("Recording ${durationSec}s live stream segment...")
+        val ytLiveReq = YoutubeDLRequest(liveUrl.trim()).apply {
+            addOption("--no-playlist")
+            addOption("--no-part")
+            addOption("-f", "best[height<=720][ext=mp4]/best[height<=720]/best")
+            addOption("--downloader", "ffmpeg")
+            addOption("--downloader-args", "ffmpeg:-t $durationSec")
+            addOption("-o", outputFile.absolutePath)
+        }
+
+        val ytAttempt = runCatching {
+            YoutubeDL.getInstance().execute(ytLiveReq, null)
+            resolveDownloadedFile(outputFile.parentFile!!, outputFile)
+        }
+        if (ytAttempt.isSuccess) {
+            return@withContext ytAttempt.getOrThrow()
+        }
+
+        // Fallback: resolve stream URLs and capture via FFmpegKit with User-Agent
         val streamUrlReq = YoutubeDLRequest(liveUrl.trim()).apply {
             addOption("-g")
             addOption("--no-playlist")
@@ -128,40 +204,45 @@ class VideoDownloader {
             .map { it.trim() }
             .filter { it.startsWith("http") }
 
-        require(directUrls.isNotEmpty()) { "Could not resolve active live stream URL." }
-
-        val inputFlags = if (directUrls.size >= 2) {
-            "-i \"${directUrls[0]}\" -i \"${directUrls[1]}\""
-        } else {
-            "-i \"${directUrls[0]}\""
+        require(directUrls.isNotEmpty()) {
+            "Could not resolve live stream URL (${ytAttempt.exceptionOrNull()?.message ?: "stream offline"})."
         }
 
-        val copyCmd = "-y $inputFlags -t $durationSec -c copy -movflags +faststart \"${outputFile.absolutePath}\""
-        val copySession = FFmpegKit.execute(copyCmd)
-        if (ReturnCode.isSuccess(copySession.returnCode) && outputFile.exists() && outputFile.length() > 1024L) {
-            return@withContext outputFile
+        val uaFlag = "-user_agent \"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36\""
+        val inputFlags = if (directUrls.size >= 2) {
+            "$uaFlag -i \"${directUrls[0]}\" $uaFlag -i \"${directUrls[1]}\""
+        } else {
+            "$uaFlag -i \"${directUrls[0]}\""
         }
 
         val transcodeCmd =
             "-y $inputFlags -t $durationSec -c:v libx264 -preset ultrafast -crf 24 -c:a aac -movflags +faststart \"${outputFile.absolutePath}\""
-        val transcodeSession = FFmpegKit.execute(transcodeCmd)
-        if (!ReturnCode.isSuccess(transcodeSession.returnCode) || !outputFile.exists()) {
-            error("Failed to capture live stream segment: ${transcodeSession.failStackTrace ?: "FFmpeg error"}")
+        val session = FFmpegKit.execute(transcodeCmd)
+        if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists() || outputFile.length() <= 1024L) {
+            val detail = session.allLogsAsString?.takeLast(280) ?: session.failStackTrace ?: "unknown FFmpeg error"
+            error("Failed to capture live stream segment: $detail")
         }
         outputFile
     }
 
     suspend fun updateEngine(context: Context): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._STABLE)
-            "Downloader engine status: $status"
+            val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel._NIGHTLY)
+            updatedThisSession = true
+            "Downloader engine updated ($status)"
         }
     }
 
     private fun resolveDownloadedFile(dir: File, expected: File): File {
-        if (expected.exists() && expected.length() > 0L) return expected
+        if (expected.exists() && expected.length() > 1024L) return expected
         val match = dir.listFiles()
-            ?.filter { it.isFile && it.name.startsWith(expected.nameWithoutExtension) }
+            ?.filter {
+                it.isFile &&
+                    it.name.startsWith(expected.nameWithoutExtension) &&
+                    !it.name.endsWith(".part") &&
+                    !it.name.endsWith(".ytdl") &&
+                    it.length() > 1024L
+            }
             ?.maxByOrNull { it.lastModified() }
         return match ?: error("Downloaded video file was not found on disk.")
     }

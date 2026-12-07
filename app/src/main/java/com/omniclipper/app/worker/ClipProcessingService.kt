@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -97,6 +98,16 @@ class ClipProcessingService : Service() {
                 ClipRepository.get(this).setStatus("Live Watch stopped", busy = activeTasks > 0)
                 maybeStopSelf()
             }
+
+            ACTION_CANCEL_ALL -> {
+                liveWatchJob?.cancel()
+                liveWatchJob = null
+                serviceScope.coroutineContext.cancelChildren()
+                activeTasks = 0
+                ClipRepository.get(this).setStatus("Cancelled by user", busy = false)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
 
         return START_NOT_STICKY
@@ -107,8 +118,17 @@ class ClipProcessingService : Service() {
         serviceScope.launch {
             try {
                 block()
+            } catch (t: Throwable) {
+                ClipRepository.get(this@ClipProcessingService)
+                    .setStatus("Error: ${t.message ?: t.javaClass.simpleName}", busy = false)
             } finally {
                 activeTasks = (activeTasks - 1).coerceAtLeast(0)
+                if (activeTasks == 0 && liveWatchJob?.isActive != true) {
+                    val repo = ClipRepository.get(this@ClipProcessingService)
+                    if (repo.isBusy.value) {
+                        repo.setStatus(repo.statusLog.value, busy = false)
+                    }
+                }
                 maybeStopSelf()
             }
         }
@@ -139,6 +159,7 @@ class ClipProcessingService : Service() {
         try {
             updateStatus("Starting download...")
             val downloaded = downloader.downloadVodOrSlice(
+                context = applicationContext,
                 url = url,
                 outputDir = workDir,
                 startTimeRange = startRange.ifBlank { null },
@@ -161,8 +182,8 @@ class ClipProcessingService : Service() {
             if (settings.autoPostEnabled) {
                 AutoPostWorker.enqueueNow(this)
             }
-        } catch (e: Exception) {
-            repo.setStatus("Error: ${e.message}", busy = false)
+        } catch (e: Throwable) {
+            repo.setStatus("Error: ${e.message ?: e.javaClass.simpleName}", busy = false)
             notifyAlert("Clip Error", e.message ?: "Failed to process video")
         } finally {
             runCatching { if (proxyFile != null && proxyFile != downloadedFile) proxyFile.delete() }
@@ -203,8 +224,8 @@ class ClipProcessingService : Service() {
             if (settings.autoPostEnabled) {
                 AutoPostWorker.enqueueNow(this)
             }
-        } catch (e: Exception) {
-            repo.setStatus("Error: ${e.message}", busy = false)
+        } catch (e: Throwable) {
+            repo.setStatus("Error: ${e.message ?: e.javaClass.simpleName}", busy = false)
             notifyAlert("Clip Error", e.message ?: "Failed to process local video")
         } finally {
             runCatching { if (proxyFile != null && proxyFile != copiedFile) proxyFile.delete() }
@@ -228,7 +249,9 @@ class ClipProcessingService : Service() {
         val clipsDir = repo.clipsDir()
 
         updateStatus("Preparing video for Gemini AI...")
-        val proxyFile = renderer.createAnalysisProxy(sourceFile, workDir)
+        val proxyFile = renderer.createAnalysisProxy(sourceFile, workDir) { msg ->
+            updateStatus(msg)
+        }
 
         val moments = gemini.analyzeVideo(
             apiKey = settings.geminiApiKey,
@@ -328,7 +351,7 @@ class ClipProcessingService : Service() {
                     var proxyFile: File? = null
                     try {
                         updateStatus("Checking YouTube Live: ${target.label}")
-                        val meta = downloader.fetchMetadata(target.url)
+                        val meta = downloader.fetchMetadata(applicationContext, target.url)
                         if (!meta.isLive) {
                             repo.updateLiveTarget(target.id) {
                                 it.copy(lastCheckedMs = System.currentTimeMillis(), lastStatus = "Offline (not live)")
@@ -341,7 +364,13 @@ class ClipProcessingService : Service() {
                         }
                         updateStatus("Capturing ${target.segmentSeconds}s from ${target.label}...")
                         liveFile = File(repo.workDir(), "live_${target.id}_${System.currentTimeMillis()}.mp4")
-                        downloader.captureLiveWindow(target.url, liveFile, target.segmentSeconds)
+                        downloader.captureLiveWindow(
+                            context = applicationContext,
+                            liveUrl = target.url,
+                            outputFile = liveFile,
+                            durationSec = target.segmentSeconds,
+                            onProgress = { msg -> updateStatus(msg) }
+                        )
 
                         proxyFile = createProxyAndAnalyzeAndRender(
                             sourceFile = liveFile,
@@ -441,6 +470,7 @@ class ClipProcessingService : Service() {
         const val ACTION_PROCESS_LOCAL_URI = "com.omniclipper.action.PROCESS_LOCAL_URI"
         const val ACTION_START_LIVE_WATCH = "com.omniclipper.action.START_LIVE_WATCH"
         const val ACTION_STOP_LIVE_WATCH = "com.omniclipper.action.STOP_LIVE_WATCH"
+        const val ACTION_CANCEL_ALL = "com.omniclipper.action.CANCEL_ALL"
 
         const val EXTRA_URL = "extra_url"
         const val EXTRA_LOCAL_URI = "extra_local_uri"
@@ -503,6 +533,13 @@ class ClipProcessingService : Service() {
         fun stopLiveWatch(context: Context) {
             val intent = Intent(context, ClipProcessingService::class.java).apply {
                 action = ACTION_STOP_LIVE_WATCH
+            }
+            context.startService(intent)
+        }
+
+        fun cancelAll(context: Context) {
+            val intent = Intent(context, ClipProcessingService::class.java).apply {
+                action = ACTION_CANCEL_ALL
             }
             context.startService(intent)
         }

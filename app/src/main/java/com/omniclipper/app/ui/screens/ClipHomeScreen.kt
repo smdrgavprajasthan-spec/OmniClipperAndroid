@@ -165,8 +165,15 @@ fun ClipHomeScreen(
                             fontWeight = FontWeight.SemiBold,
                             style = MaterialTheme.typography.labelLarge
                         )
-                        TextButton(onClick = onOpenQueue) {
-                            Text("View Queue")
+                        Row {
+                            if (isBusy) {
+                                TextButton(onClick = { viewModel.cancelAllProcessing() }) {
+                                    Text("Cancel", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                            TextButton(onClick = onOpenQueue) {
+                                Text("View Queue")
+                            }
                         }
                     }
                     if (isBusy) {

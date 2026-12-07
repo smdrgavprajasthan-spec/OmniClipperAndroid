@@ -184,6 +184,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Stopping Live Watch...")
     }
 
+    fun cancelAllProcessing() {
+        ClipProcessingService.cancelAll(ctx)
+        repo.setStatus("Cancelled", busy = false)
+        showToast("Cancelled active task")
+    }
+
+    fun disconnectYouTube() {
+        settingsStore.update {
+            it.copy(
+                ytAccessToken = "",
+                ytRefreshToken = "",
+                ytTokenExpiryMs = 0L,
+                ytChannelName = ""
+            )
+        }
+        showToast("YouTube disconnected")
+    }
+
     fun updateClipMetadata(
         clipId: String,
         title: String,

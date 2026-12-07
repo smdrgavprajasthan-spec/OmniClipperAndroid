@@ -119,11 +119,24 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (settings.ytChannelName.isNotBlank()) {
-                    Text(
-                        "Connected Channel: ${settings.ytChannelName}",
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Connected Channel: ${settings.ytChannelName}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = {
+                            viewModel.disconnectYouTube()
+                            ytStatus = ""
+                        }) {
+                            Text("Disconnect")
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = settings.ytClientId,

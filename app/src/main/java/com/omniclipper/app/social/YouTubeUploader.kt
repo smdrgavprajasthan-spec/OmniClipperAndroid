@@ -1,13 +1,16 @@
 package com.omniclipper.app.social
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import androidx.browser.customtabs.CustomTabsIntent
+import com.omniclipper.app.MainActivity
 import com.omniclipper.app.data.SettingsStore
 import com.omniclipper.app.model.AspectRatioSpec
 import com.omniclipper.app.model.ClipItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -63,6 +66,7 @@ class YouTubeUploader(private val context: Context) {
             val challenge = generateCodeChallenge(verifier)
 
             val serverSocket = ServerSocket(REDIRECT_PORT, 1, InetAddress.getByName("127.0.0.1")).apply {
+                reuseAddress = true
                 soTimeout = 180_000
             }
 
@@ -80,46 +84,108 @@ class YouTubeUploader(private val context: Context) {
 
                 withContext(Dispatchers.Main) {
                     val customTabs = CustomTabsIntent.Builder().build()
-                    customTabs.intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    customTabs.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     customTabs.launchUrl(context, authUri)
                 }
 
-                val code = waitForCallbackCode(serverSocket)
-                exchangeCodeForTokens(cleanClientId, clientSecret.trim(), code, verifier)
+                serverSocket.accept().use { socket ->
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                    val requestLine = reader.readLine().orEmpty()
+                    val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                    val query = path.substringAfter("?", "")
+                    val params = query.split("&").mapNotNull { part ->
+                        val idx = part.indexOf("=")
+                        if (idx <= 0) null
+                        else URLDecoder.decode(part.substring(0, idx), "UTF-8") to
+                            URLDecoder.decode(part.substring(idx + 1), "UTF-8")
+                    }.toMap()
+
+                    val authError = params["error"]
+                    val code = params["code"]
+
+                    if (authError != null || code.isNullOrBlank()) {
+                        val errMsg = authError ?: "No authorization code received."
+                        sendBrowserHtml(
+                            socket,
+                            "<h2>Sign-In Cancelled</h2><p>$errMsg</p>"
+                        )
+                        error("Google OAuth error: $errMsg")
+                    }
+
+                    // Bring OmniClipper back to foreground before calling oauth2.googleapis.com
+                    // so OEM Android ROMs don't block background DNS/network access.
+                    withContext(Dispatchers.Main) {
+                        val returnIntent = Intent(context, MainActivity::class.java).apply {
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            )
+                        }
+                        context.startActivity(returnIntent)
+                    }
+
+                    val channelResult = runCatching {
+                        exchangeCodeWithRetries(cleanClientId, clientSecret.trim(), code, verifier)
+                    }
+
+                    channelResult.fold(
+                        onSuccess = { channelName ->
+                            sendBrowserHtml(
+                                socket,
+                                "<h2>YouTube Connected!</h2>" +
+                                    "<p>Channel: <b>$channelName</b></p>" +
+                                    "<p>You can close this tab and return to OmniClipper.</p>"
+                            )
+                            channelName
+                        },
+                        onFailure = { err ->
+                            sendBrowserHtml(
+                                socket,
+                                "<h2>Connection Failed</h2>" +
+                                    "<p>${err.message ?: "Could not exchange token."}</p>" +
+                                    "<p>Please return to OmniClipper and try again.</p>"
+                            )
+                            throw err
+                        }
+                    )
+                }
             } finally {
                 runCatching { serverSocket.close() }
             }
         }
     }
 
-    private fun waitForCallbackCode(serverSocket: ServerSocket): String {
-        serverSocket.accept().use { socket ->
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-            val requestLine = reader.readLine().orEmpty()
-            val path = requestLine.split(" ").getOrNull(1).orEmpty()
-            val query = path.substringAfter("?", "")
-            val params = query.split("&").mapNotNull { part ->
-                val idx = part.indexOf("=")
-                if (idx <= 0) null
-                else URLDecoder.decode(part.substring(0, idx), "UTF-8") to
-                    URLDecoder.decode(part.substring(idx + 1), "UTF-8")
-            }.toMap()
-
-            val html = if (params.containsKey("code")) {
-                "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>" +
-                    "<h2>YouTube Connected!</h2><p>You can close this tab and return to OmniClipper.</p></body></html>"
-            } else {
-                "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>" +
-                    "<h2>Sign-In Cancelled</h2><p>${params["error"] ?: "No authorization code received."}</p></body></html>"
-            }
-
-            val response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
-            socket.getOutputStream().write(response.toByteArray())
+    private fun sendBrowserHtml(socket: java.net.Socket, bodyHtml: String) {
+        val html = "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>$bodyHtml</body></html>"
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        val response = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/html; charset=UTF-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        runCatching {
+            socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+            socket.getOutputStream().write(bytes)
             socket.getOutputStream().flush()
-
-            params["error"]?.let { error("Google OAuth error: $it") }
-            return params["code"] ?: error("Did not receive Google authorization code.")
         }
+    }
+
+    private suspend fun exchangeCodeWithRetries(
+        clientId: String,
+        clientSecret: String,
+        code: String,
+        verifier: String
+    ): String {
+        var lastError: Throwable? = null
+        repeat(4) { attempt ->
+            try {
+                if (attempt > 0) delay(900L * attempt)
+                return exchangeCodeForTokens(clientId, clientSecret, code, verifier)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Token exchange failed")
     }
 
     private fun exchangeCodeForTokens(

@@ -16,17 +16,19 @@ class ClipRenderer {
 
     suspend fun createAnalysisProxy(
         sourceFile: File,
-        workDir: File
+        workDir: File,
+        onProgress: (String) -> Unit = {}
     ): File = withContext(Dispatchers.IO) {
-        if (sourceFile.length() <= 45L * 1024L * 1024L) {
+        if (sourceFile.length() <= 24L * 1024L * 1024L) {
             return@withContext sourceFile
         }
+        onProgress("Compressing video for fast Gemini AI scan...")
         val proxyFile = File(workDir, "proxy_${System.currentTimeMillis()}.mp4")
         val cmd = "-y -i \"${sourceFile.absolutePath}\" " +
-            "-vf \"scale='min(640,iw)':-2\" -c:v libx264 -preset veryfast -crf 30 " +
-            "-c:a aac -b:a 64k -ac 1 \"${proxyFile.absolutePath}\""
+            "-vf \"scale='min(480,iw)':-2,fps=2\" -c:v libx264 -preset ultrafast -crf 32 " +
+            "-c:a aac -b:a 48k -ac 1 -movflags +faststart \"${proxyFile.absolutePath}\""
         val session = FFmpegKit.execute(cmd)
-        if (ReturnCode.isSuccess(session.returnCode) && proxyFile.exists() && proxyFile.length() > 0L) {
+        if (ReturnCode.isSuccess(session.returnCode) && proxyFile.exists() && proxyFile.length() > 1024L) {
             proxyFile
         } else {
             sourceFile

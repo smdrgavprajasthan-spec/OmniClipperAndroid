@@ -9,6 +9,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -43,9 +44,9 @@ data class DetectedClipMoment(
 class GeminiAnalyzer {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(180, TimeUnit.SECONDS)
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(300, TimeUnit.SECONDS)
         .build()
 
     private val json = Json {
@@ -84,10 +85,11 @@ class GeminiAnalyzer {
         onProgress: (String) -> Unit
     ): List<DetectedClipMoment> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
-        require(cleanKey.isNotBlank()) { "Google AI Studio API key is missing. Add it in Settings." }
+        require(cleanKey.isNotBlank()) { "Google AI Studio API key is missing. Add it in Setup." }
         require(videoFile.exists() && videoFile.length() > 0L) { "Video file for analysis is missing." }
 
-        onProgress("Uploading video to Gemini AI...")
+        val sizeMb = String.format("%.1f", videoFile.length() / (1024.0 * 1024.0))
+        onProgress("Uploading video ($sizeMb MB) to Gemini AI...")
         val uploaded = uploadToGeminiFileApi(cleanKey, videoFile)
         val fileName = uploaded.first
         val fileUri = uploaded.second
@@ -131,7 +133,7 @@ class GeminiAnalyzer {
             }.toString()
 
             val generateUrl =
-                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey"
+                "https://generativelanguage.googleapis.com/v1beta/models/${model.trim()}:generateContent?key=$cleanKey"
             val req = Request.Builder()
                 .url(generateUrl)
                 .post(requestBodyJson.toRequestBody("application/json".toMediaType()))
@@ -204,7 +206,7 @@ class GeminiAnalyzer {
     private suspend fun waitUntilFileActive(apiKey: String, fileName: String) {
         val normalizedName = if (fileName.startsWith("files/")) fileName else "files/$fileName"
         val checkUrl = "https://generativelanguage.googleapis.com/v1beta/$normalizedName?key=$apiKey"
-        repeat(60) {
+        repeat(120) {
             val req = Request.Builder().url(checkUrl).get().build()
             val state = client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
@@ -303,15 +305,24 @@ Return ONLY valid JSON matching this exact structure:
         includeCredits: Boolean
     ): List<DetectedClipMoment> {
         val root = json.parseToJsonElement(rawResponse).jsonObject
-        val candidates = root["candidates"]?.jsonArray ?: return emptyList()
-        if (candidates.isEmpty()) return emptyList()
+        val candidates = root["candidates"]?.jsonArray
+        if (candidates == null || candidates.isEmpty()) {
+            val blockReason = root["promptFeedback"]?.jsonObject?.get("blockReason")?.jsonPrimitive?.content
+            error("Gemini returned no candidates${blockReason?.let { " (blocked: $it)" } ?: ""}.")
+        }
 
-        val textPayload = candidates[0].jsonObject["content"]
-            ?.jsonObject?.get("parts")
-            ?.jsonArray?.firstOrNull()
-            ?.jsonObject?.get("text")
-            ?.jsonPrimitive?.content
-            ?: return emptyList()
+        val firstCand = candidates[0].jsonObject
+        val finishReason = firstCand["finishReason"]?.jsonPrimitive?.content
+        val parts = firstCand["content"]?.jsonObject?.get("parts")?.jsonArray
+            ?: error("Gemini returned empty content (finishReason=$finishReason).")
+
+        // Skip thinking parts if model returned thought blocks alongside answer
+        val textPayload = parts.lastOrNull { elem ->
+            val obj = elem.jsonObject
+            obj["thought"]?.jsonPrimitive?.booleanOrNull != true && obj["text"] != null
+        }?.jsonObject?.get("text")?.jsonPrimitive?.content
+            ?: parts.lastOrNull()?.jsonObject?.get("text")?.jsonPrimitive?.content
+            ?: error("Gemini returned no text output (finishReason=$finishReason).")
 
         val cleaned = textPayload
             .removePrefix("```json")
@@ -319,13 +330,22 @@ Return ONLY valid JSON matching this exact structure:
             .removeSuffix("```")
             .trim()
 
-        val parsedObj = json.parseToJsonElement(cleaned).jsonObject
-        val clipArray: JsonArray = parsedObj["clips"]?.jsonArray ?: return emptyList()
+        val parsedElem = runCatching { json.parseToJsonElement(cleaned) }
+            .getOrElse { err ->
+                error("Could not parse Gemini JSON (${err.message}): ${cleaned.take(160)}")
+            }
+
+        val clipArray: JsonArray = when {
+            parsedElem is JsonArray -> parsedElem
+            parsedElem is JsonObject -> parsedElem["clips"]?.jsonArray
+                ?: error("Gemini JSON had no 'clips' list: ${cleaned.take(160)}")
+            else -> error("Unexpected Gemini JSON format.")
+        }
 
         return clipArray.mapNotNull { elem ->
             val obj = elem.jsonObject
-            val start = obj["startSec"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
-            val end = obj["endSec"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
+            val start = obj.doubleOrNull("startSec", "start_sec") ?: return@mapNotNull null
+            val end = obj.doubleOrNull("endSec", "end_sec") ?: return@mapNotNull null
             if (end <= start + 3.0) return@mapNotNull null
 
             val defaultCredit = if (includeCredits) {
@@ -334,8 +354,8 @@ Return ONLY valid JSON matching this exact structure:
 
             val subs = obj["subtitles"]?.jsonArray?.mapNotNull { subElem ->
                 val subObj = subElem.jsonObject
-                val s = subObj["startSec"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
-                val e = subObj["endSec"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return@mapNotNull null
+                val s = subObj.doubleOrNull("startSec", "start_sec") ?: return@mapNotNull null
+                val e = subObj.doubleOrNull("endSec", "end_sec") ?: return@mapNotNull null
                 val t = subObj["text"]?.jsonPrimitive?.content?.trim().orEmpty()
                 if (t.isBlank() || e <= s) null else SubtitleSegment(s, e, t)
             } ?: emptyList()
@@ -362,6 +382,14 @@ Return ONLY valid JSON matching this exact structure:
                 subtitles = subs
             )
         }
+    }
+
+    private fun JsonObject.doubleOrNull(vararg keys: String): Double? {
+        for (k in keys) {
+            val v = this[k]?.jsonPrimitive?.content?.toDoubleOrNull()
+            if (v != null) return v
+        }
+        return null
     }
 
     private fun JsonObject.intOr(key: String, fallback: Int): Int {
