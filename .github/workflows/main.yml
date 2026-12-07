@@ -33,3 +33,4 @@ jobs:
           name: OmniClipper-Android-APK
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 30
+        
